@@ -30,7 +30,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
-#include <HTTPUpdate.h>
+#include <HTT#include \u003CPreferences.h>PUpdate.h>
 #include <Preferences.h>
 #include <time.h>
 #include <ArduinoJson.h>
