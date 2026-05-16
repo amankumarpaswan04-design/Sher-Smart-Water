@@ -103,14 +103,15 @@ int       lastOtaRequest   = 0;
 
 struct Slot {
   bool  enabled;
-  int   hh;
-  int   mm;
-  bool  firedToday;
+  int   startH, startM;
+  int   endH,   endM;
+  bool  startedToday;
+  bool  stoppedToday;
   int   dayMark;
 };
-Slot morning   = { false, 6,  30, false, -1 };
-Slot afternoon = { false, 13, 0,  false, -1 };
-Slot evening   = { false, 19, 0,  false, -1 };
+Slot morning   = { false, 6,  30, 7,  0,  false, false, -1 };
+Slot afternoon = { false, 13, 0,  13, 30, false, false, -1 };
+Slot evening   = { false, 19, 0,  19, 30, false, false, -1 };
 
 // BLE
 NimBLECharacteristic *statusChar = nullptr;
@@ -322,14 +323,21 @@ void pullControlState() {
     String base = String("/schedules/") + path;
     if (Firebase.RTDB.getBool(&fbdo, (base + "/enabled").c_str()))
       s.enabled = fbdo.to<bool>();
-    if (Firebase.RTDB.getString(&fbdo, (base + "/time").c_str())) {
-      String t = fbdo.to<const char *>();
-      int colon = t.indexOf(':');
-      if (colon > 0) {
-        s.hh = t.substring(0, colon).toInt();
-        s.mm = t.substring(colon + 1).toInt();
+
+    auto parseHHMM = [&](const char *key, int &hh, int &mm) {
+      if (Firebase.RTDB.getString(&fbdo, (base + "/" + key).c_str())) {
+        String t = fbdo.to<const char *>();
+        int colon = t.indexOf(':');
+        if (colon > 0) {
+          hh = t.substring(0, colon).toInt();
+          mm = t.substring(colon + 1).toInt();
+        }
       }
-    }
+    };
+    parseHHMM("startTime", s.startH, s.startM);
+    parseHHMM("endTime",   s.endH,   s.endM);
+    // backwards-compat: if only old "time" field exists, treat it as startTime
+    parseHHMM("time", s.startH, s.startM);
   };
   loadSlot(morning,   "morning");
   loadSlot(afternoon, "afternoon");
@@ -384,14 +392,33 @@ void checkSchedules() {
   struct tm t;
   if (!getLocalTime(&t, 50)) return;
   int dayMark = t.tm_yday;
+  int nowMins = t.tm_hour * 60 + t.tm_min;
 
   auto runIfDue = [&](Slot &s, const char *name) {
-    if (!s.enabled) { s.firedToday = false; s.dayMark = dayMark; return; }
-    if (s.dayMark != dayMark) { s.firedToday = false; s.dayMark = dayMark; }
-    if (!s.firedToday && t.tm_hour == s.hh && t.tm_min == s.mm) {
-      log(String("Schedule fire: ") + name);
+    if (s.dayMark != dayMark) {
+      s.startedToday = false;
+      s.stoppedToday = false;
+      s.dayMark = dayMark;
+    }
+    if (!s.enabled) return;
+
+    int startMins = s.startH * 60 + s.startM;
+    int endMins   = s.endH   * 60 + s.endM;
+    bool overnight = endMins <= startMins;   // wraps past midnight
+
+    // Active window check
+    bool active = overnight
+        ? (nowMins >= startMins || nowMins < endMins)
+        : (nowMins >= startMins && nowMins < endMins);
+
+    if (active && !s.startedToday) {
+      log(String("Schedule START: ") + name);
       setMotor(true);
-      s.firedToday = true;
+      s.startedToday = true;
+    } else if (!active && s.startedToday && !s.stoppedToday) {
+      log(String("Schedule STOP: ") + name);
+      setMotor(false);
+      s.stoppedToday = true;
     }
   };
 

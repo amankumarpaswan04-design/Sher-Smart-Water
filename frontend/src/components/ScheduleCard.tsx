@@ -8,7 +8,7 @@ import {
   Platform,
 } from 'react-native';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { Sunrise, Sun, Moon } from 'lucide-react-native';
+import { Sunrise, Sun, Moon, ArrowRight } from 'lucide-react-native';
 import { colors, fonts, radii, spacing } from '../theme';
 
 export type ScheduleSlot = 'morning' | 'afternoon' | 'evening';
@@ -16,32 +16,37 @@ export type ScheduleSlot = 'morning' | 'afternoon' | 'evening';
 type Props = {
   slot: ScheduleSlot;
   enabled: boolean;
-  time: string; // HH:MM
+  startTime: string; // HH:MM
+  endTime: string;   // HH:MM
   onToggle: (enabled: boolean) => void;
-  onTimeChange: (time: string) => void;
+  onStartChange: (time: string) => void;
+  onEndChange: (time: string) => void;
 };
 
 const META: Record<
   ScheduleSlot,
-  { title: string; subtitle: string; Icon: any; defaultTime: string }
+  { title: string; subtitle: string; Icon: any; defaultStart: string; defaultEnd: string }
 > = {
   morning: {
     title: 'Morning',
     subtitle: 'Start the day',
     Icon: Sunrise,
-    defaultTime: '06:30',
+    defaultStart: '06:30',
+    defaultEnd: '07:00',
   },
   afternoon: {
     title: 'Afternoon',
     subtitle: 'Midday refresh',
     Icon: Sun,
-    defaultTime: '13:00',
+    defaultStart: '13:00',
+    defaultEnd: '13:30',
   },
   evening: {
     title: 'Evening',
     subtitle: 'Night top-up',
     Icon: Moon,
-    defaultTime: '19:00',
+    defaultStart: '19:00',
+    defaultEnd: '19:30',
   },
 };
 
@@ -67,20 +72,42 @@ function display(t: string): string {
     .padStart(2, '0')} ${period}`;
 }
 
+function minutesBetween(start: string, end: string): number {
+  const [sh, sm] = start.split(':').map((x) => parseInt(x, 10) || 0);
+  const [eh, em] = end.split(':').map((x) => parseInt(x, 10) || 0);
+  let diff = eh * 60 + em - (sh * 60 + sm);
+  if (diff <= 0) diff += 24 * 60; // overnight wrap
+  return diff;
+}
+
+function durationLabel(start: string, end: string): string {
+  const mins = minutesBetween(start, end);
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m === 0 ? `${h}h` : `${h}h ${m}m`;
+}
+
 export default function ScheduleCard({
   slot,
   enabled,
-  time,
+  startTime,
+  endTime,
   onToggle,
-  onTimeChange,
+  onStartChange,
+  onEndChange,
 }: Props) {
   const meta = META[slot];
-  const [showPicker, setShowPicker] = useState(false);
+  const [picker, setPicker] = useState<null | 'start' | 'end'>(null);
   const Icon = meta.Icon;
-  const safeTime = time || meta.defaultTime;
+  const safeStart = startTime || meta.defaultStart;
+  const safeEnd = endTime || meta.defaultEnd;
 
   return (
-    <View style={[styles.card, enabled && styles.cardActive]} testID={`schedule-card-${slot}`}>
+    <View
+      style={[styles.card, enabled && styles.cardActive]}
+      testID={`schedule-card-${slot}`}
+    >
       <View style={styles.topRow}>
         <View style={[styles.iconWrap, enabled && styles.iconWrapActive]}>
           <Icon size={22} color={enabled ? colors.bg : colors.gold} />
@@ -98,27 +125,51 @@ export default function ScheduleCard({
         />
       </View>
 
-      <Pressable
-        testID={`schedule-time-${slot}`}
-        onPress={() => setShowPicker(true)}
-        style={styles.timeRow}
-      >
-        <Text style={styles.timeLabel}>RUN AT</Text>
-        <Text style={[styles.timeText, !enabled && { color: colors.textMuted }]}>
-          {display(safeTime)}
-        </Text>
-      </Pressable>
+      <View style={styles.timeRow}>
+        <Pressable
+          testID={`schedule-start-${slot}`}
+          onPress={() => setPicker('start')}
+          style={styles.timeBox}
+        >
+          <Text style={styles.timeLabel}>START</Text>
+          <Text style={[styles.timeText, !enabled && { color: colors.textMuted }]}>
+            {display(safeStart)}
+          </Text>
+        </Pressable>
 
-      {showPicker && (
+        <ArrowRight size={18} color={colors.textMuted} />
+
+        <Pressable
+          testID={`schedule-end-${slot}`}
+          onPress={() => setPicker('end')}
+          style={styles.timeBox}
+        >
+          <Text style={styles.timeLabel}>STOP</Text>
+          <Text style={[styles.timeText, !enabled && { color: colors.textMuted }]}>
+            {display(safeEnd)}
+          </Text>
+        </Pressable>
+      </View>
+
+      <Text style={styles.durationText} testID={`schedule-duration-${slot}`}>
+        Runs for {durationLabel(safeStart, safeEnd)}
+      </Text>
+
+      {picker !== null && (
         <DateTimePicker
-          value={parseTime(safeTime)}
+          value={parseTime(picker === 'start' ? safeStart : safeEnd)}
           mode="time"
           is24Hour={false}
           display={Platform.OS === 'ios' ? 'spinner' : 'default'}
           themeVariant="dark"
           onChange={(_event, date) => {
-            setShowPicker(Platform.OS === 'ios');
-            if (date) onTimeChange(fmt(date));
+            const currentPicker = picker;
+            setPicker(Platform.OS === 'ios' ? picker : null);
+            if (date) {
+              const next = fmt(date);
+              if (currentPicker === 'start') onStartChange(next);
+              else onEndChange(next);
+            }
           }}
         />
       )}
@@ -167,23 +218,36 @@ const styles = StyleSheet.create({
   subtitle: { ...fonts.small, color: colors.textMuted, marginTop: 2 },
   timeRow: {
     marginTop: 16,
-    paddingVertical: 14,
-    paddingHorizontal: 18,
-    backgroundColor: '#0F0F0F',
-    borderRadius: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 10,
+  },
+  timeBox: {
+    flex: 1,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    backgroundColor: '#0F0F0F',
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: 'rgba(212,175,55,0.1)',
+    alignItems: 'flex-start',
   },
   timeLabel: {
     ...fonts.label,
     color: colors.textMuted,
+    marginBottom: 4,
   },
   timeText: {
-    ...fonts.h3,
     fontFamily: 'PlayfairDisplay_700Bold',
+    fontSize: 20,
+    lineHeight: 26,
     color: colors.gold,
+  },
+  durationText: {
+    ...fonts.small,
+    color: colors.textMuted,
+    marginTop: 10,
+    textAlign: 'right',
   },
 });
