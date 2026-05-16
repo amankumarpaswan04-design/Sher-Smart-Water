@@ -20,7 +20,13 @@ import {
   updateValues,
   DeviceState,
 } from '../../src/lib/firebase';
-import { initBle, isBleSupported } from '../../src/lib/ble';
+import {
+  initBle,
+  onConnectionChange,
+  onTelemetry,
+  writeMotorBle,
+  getConnectedDeviceId,
+} from '../../src/lib/ble';
 
 export default function Dashboard() {
   const [state, setState] = useState<DeviceState>({
@@ -30,14 +36,38 @@ export default function Dashboard() {
     dryRun: false,
   });
   const [connected, setConnected] = useState<ConnMode>('offline');
+  const [bleDeviceId, setBleDeviceId] = useState<string | null>(null);
+  const [firebaseAlive, setFirebaseAlive] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const writeLock = useRef(false);
 
+  // Initialise BLE and listen for connection changes
   useEffect(() => {
     initBle();
+    const unsubConn = onConnectionChange((id) => setBleDeviceId(id));
+    return () => { unsubConn(); };
+  }, []);
+
+  // Listen for BLE telemetry (used when offline)
+  useEffect(() => {
+    const unsub = onTelemetry((t) => {
+      setState((prev) => ({
+        ...prev,
+        waterLevel: t.level ?? prev.waterLevel,
+        motorControl: !!t.motor,
+        autoCut: t.autoCut !== undefined ? !!t.autoCut : prev.autoCut,
+        dryRun: !!t.dryRun,
+      }));
+    });
+    return () => { unsub(); };
+  }, []);
+
+  // Firebase subscription (live cloud sync)
+  useEffect(() => {
     const unsub = subscribe(
       '/',
       (val) => {
+        setFirebaseAlive(true);
         if (val && typeof val === 'object') {
           setState((prev) => ({
             ...prev,
@@ -50,30 +80,50 @@ export default function Dashboard() {
             wifi: val.wifi,
           }));
         }
-        setConnected(isBleSupported() ? 'ble' : 'firebase');
       },
-      (e) => {
-        console.log('Firebase subscribe error', e);
-        setConnected('offline');
-      },
+      () => setFirebaseAlive(false),
     );
-    return () => {
-      try { unsub(); } catch (e) { /* noop */ }
-    };
+    return () => { try { unsub(); } catch (e) { /* noop */ } };
   }, []);
+
+  // Connection mode priority: Firebase live > BLE > Offline
+  useEffect(() => {
+    if (firebaseAlive) setConnected('firebase');
+    else if (bleDeviceId) setConnected('ble');
+    else setConnected('offline');
+  }, [firebaseAlive, bleDeviceId]);
 
   const onToggleMotor = async (next: boolean) => {
     if (writeLock.current) return;
     writeLock.current = true;
     setState((s) => ({ ...s, motorControl: next }));
-    try {
-      await writeValue('/motorControl', next);
-    } catch (e: any) {
-      Alert.alert('Connection Error', 'Could not reach the device. Try again.');
-      setState((s) => ({ ...s, motorControl: !next }));
-    } finally {
-      writeLock.current = false;
+
+    // Send via BOTH channels — whichever reaches the ESP32 first wins.
+    const promises: Promise<any>[] = [];
+    if (firebaseAlive) {
+      promises.push(
+        writeValue('/motorControl', next).catch((e) => {
+          console.log('Firebase motor write failed', e);
+          return null;
+        }),
+      );
     }
+    if (getConnectedDeviceId()) {
+      promises.push(writeMotorBle(next));
+    }
+
+    if (promises.length === 0) {
+      Alert.alert(
+        'No connection',
+        'Phone not connected to ESP32 via Cloud or Bluetooth. Try reconnecting from Network tab.',
+      );
+      setState((s) => ({ ...s, motorControl: !next }));
+    } else {
+      try {
+        await Promise.allSettled(promises);
+      } catch (e) { /* noop */ }
+    }
+    writeLock.current = false;
   };
 
   const protectionSummary = useMemo(() => {
@@ -85,9 +135,7 @@ export default function Dashboard() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    try {
-      await updateValues('/', { ping: Date.now() });
-    } catch (e) { /* noop */ }
+    try { await updateValues('/', { ping: Date.now() }); } catch (e) { /* noop */ }
     setTimeout(() => setRefreshing(false), 600);
   };
 
@@ -149,6 +197,41 @@ export default function Dashboard() {
             {protectionSummary}
           </Text>
         </Card>
+
+        <Card style={styles.modeCard} testID="control-mode-card">
+          <Text style={styles.cardLabel}>Active control channels</Text>
+          <View style={styles.modeRow}>
+            <View style={styles.dotRow}>
+              <View
+                style={[
+                  styles.dot,
+                  { backgroundColor: firebaseAlive ? colors.success : colors.textDim },
+                ]}
+              />
+              <Text style={styles.modeText}>Firebase (Cloud)</Text>
+            </View>
+            <Text style={styles.modeBadge}>
+              {firebaseAlive ? 'CONNECTED' : 'OFFLINE'}
+            </Text>
+          </View>
+          <View style={styles.modeRow}>
+            <View style={styles.dotRow}>
+              <View
+                style={[
+                  styles.dot,
+                  { backgroundColor: bleDeviceId ? colors.gold : colors.textDim },
+                ]}
+              />
+              <Text style={styles.modeText}>Bluetooth (Local)</Text>
+            </View>
+            <Text style={styles.modeBadge}>
+              {bleDeviceId ? 'CONNECTED' : 'OFFLINE'}
+            </Text>
+          </View>
+          <Text style={styles.hint}>
+            Internet available toh cloud, warna BLE se control hoga.
+          </Text>
+        </Card>
       </ScrollView>
     </SafeAreaView>
   );
@@ -174,10 +257,7 @@ const styles = StyleSheet.create({
     marginTop: 2,
     letterSpacing: 1,
   },
-  tankWrap: {
-    alignItems: 'center',
-    marginBottom: spacing.lg,
-  },
+  tankWrap: { alignItems: 'center', marginBottom: spacing.lg },
   statsRow: {
     flexDirection: 'row',
     gap: spacing.md,
@@ -206,4 +286,21 @@ const styles = StyleSheet.create({
     color: colors.gold,
     marginTop: spacing.sm,
   },
+  modeCard: { marginTop: spacing.md },
+  modeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(212,175,55,0.06)',
+  },
+  dotRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  dot: { width: 8, height: 8, borderRadius: 4 },
+  modeText: { ...fonts.bodyMed, color: colors.textMain },
+  modeBadge: {
+    ...fonts.label,
+    color: colors.textMuted,
+  },
+  hint: { ...fonts.small, color: colors.textDim, marginTop: 10 },
 });

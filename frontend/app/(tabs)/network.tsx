@@ -21,6 +21,9 @@ import {
   scanDevices,
   connectAndScanWifi,
   sendWifiCredentials,
+  connectAndKeep,
+  disconnect as bleDisconnect,
+  onConnectionChange,
   BleNetwork,
 } from '../../src/lib/ble';
 import { updateValues, subscribe } from '../../src/lib/firebase';
@@ -37,13 +40,19 @@ export default function NetworkScreen() {
   const [password, setPassword] = useState('');
   const [supported, setSupported] = useState(false);
   const [savedSsid, setSavedSsid] = useState<string>('');
+  const [persistentBle, setPersistentBle] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
 
   useEffect(() => {
     setSupported(initBle());
-    const unsub = subscribe('/wifi', (val) => {
+    const unsubFb = subscribe('/wifi', (val) => {
       if (val?.ssid) setSavedSsid(val.ssid);
     });
-    return () => { try { unsub(); } catch (e) { /* noop */ } };
+    const unsubConn = onConnectionChange((id) => setPersistentBle(id));
+    return () => {
+      try { unsubFb(); } catch (e) { /* noop */ }
+      unsubConn();
+    };
   }, []);
 
   const requestPerms = async () => {
@@ -182,6 +191,62 @@ export default function NetworkScreen() {
               )}
             </Pressable>
           ))}
+        </Card>
+
+        <Card style={{ marginTop: spacing.md }} testID="offline-control-card">
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+            <Bluetooth size={20} color={colors.gold} />
+            <Text style={styles.cardTitle}>Offline Control</Text>
+          </View>
+          <Text style={styles.helper}>
+            {persistentBle
+              ? 'Bluetooth se motor control active — internet na bhi ho, app chalegi.'
+              : 'Internet na ho toh ESP32 se direct BLE connect karke offline control milta hai.'}
+          </Text>
+          {connectedDevice ? (
+            persistentBle === connectedDevice.id ? (
+              <Pressable
+                testID="ble-disconnect-button"
+                onPress={async () => {
+                  setConnecting(true);
+                  await bleDisconnect();
+                  setConnecting(false);
+                }}
+                style={({ pressed }) => [
+                  styles.outlineBtn,
+                  pressed && { opacity: 0.85 },
+                  connecting && { opacity: 0.6 },
+                ]}
+              >
+                <Text style={styles.outlineBtnText}>Disconnect Bluetooth</Text>
+              </Pressable>
+            ) : (
+              <Pressable
+                testID="ble-connect-button"
+                onPress={async () => {
+                  setConnecting(true);
+                  const ok = await connectAndKeep(connectedDevice.id);
+                  setConnecting(false);
+                  if (!ok) Alert.alert('Failed', 'BLE connect failed. Try again.');
+                }}
+                disabled={connecting}
+                style={({ pressed }) => [
+                  styles.primaryBtnAlt,
+                  pressed && { opacity: 0.85 },
+                  connecting && { opacity: 0.6 },
+                ]}
+              >
+                <Bluetooth size={18} color={colors.bg} />
+                <Text style={styles.primaryBtnAltText}>
+                  {connecting ? 'Connecting…' : 'Connect for Offline Control'}
+                </Text>
+              </Pressable>
+            )
+          ) : (
+            <Text style={[styles.helper, { color: colors.textDim }]}>
+              Pehle upar se ek device pick karo.
+            </Text>
+          )}
         </Card>
 
         <Card style={{ marginTop: spacing.md }} testID="wifi-list-card">
@@ -343,5 +408,33 @@ const styles = StyleSheet.create({
     ...fonts.bodyBold,
     color: colors.bg,
     letterSpacing: 0.5,
+  },
+  primaryBtnAlt: {
+    marginTop: spacing.md,
+    backgroundColor: colors.gold,
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  primaryBtnAltText: {
+    ...fonts.bodyBold,
+    color: colors.bg,
+  },
+  outlineBtn: {
+    marginTop: spacing.md,
+    borderWidth: 1.5,
+    borderColor: colors.gold,
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'transparent',
+  },
+  outlineBtnText: {
+    ...fonts.bodyBold,
+    color: colors.gold,
   },
 });
