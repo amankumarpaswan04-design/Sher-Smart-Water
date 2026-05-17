@@ -6,6 +6,7 @@ import {
   ScrollView,
   RefreshControl,
   Alert,
+  Pressable,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Droplet, Zap } from 'lucide-react-native';
@@ -24,8 +25,10 @@ import {
   initBle,
   onConnectionChange,
   onTelemetry,
+  onError,
   writeMotorBle,
   getConnectedDeviceId,
+  connectAndKeep,
 } from '../../src/lib/ble';
 
 export default function Dashboard() {
@@ -39,18 +42,22 @@ export default function Dashboard() {
   const [bleDeviceId, setBleDeviceId] = useState<string | null>(null);
   const [firebaseAlive, setFirebaseAlive] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [bleError, setBleError] = useState<string | null>(null);
+  const [lastTelemetryMs, setLastTelemetryMs] = useState<number>(0);
   const writeLock = useRef(false);
 
-  // Initialise BLE and listen for connection changes
+  // Initialise BLE and listen for connection + errors
   useEffect(() => {
     initBle();
     const unsubConn = onConnectionChange((id) => setBleDeviceId(id));
-    return () => { unsubConn(); };
+    const unsubErr = onError((m) => setBleError(m));
+    return () => { unsubConn(); unsubErr(); };
   }, []);
 
   // Listen for BLE telemetry (used when offline)
   useEffect(() => {
     const unsub = onTelemetry((t) => {
+      setLastTelemetryMs(Date.now());
       setState((prev) => ({
         ...prev,
         waterLevel: t.level ?? prev.waterLevel,
@@ -228,6 +235,30 @@ export default function Dashboard() {
               {bleDeviceId ? 'CONNECTED' : 'OFFLINE'}
             </Text>
           </View>
+          {bleDeviceId && (
+            <Text style={styles.hint} testID="ble-last-telemetry">
+              {lastTelemetryMs
+                ? `Last telemetry: ${Math.round((Date.now() - lastTelemetryMs) / 1000)}s ago`
+                : 'Waiting for telemetry from ESP32…'}
+            </Text>
+          )}
+          {bleError && (
+            <Text style={styles.errorText} testID="ble-error-text">
+              {bleError}
+            </Text>
+          )}
+          {bleDeviceId && (
+            <Pressable
+              testID="ble-reconnect-button"
+              onPress={async () => {
+                const id = bleDeviceId;
+                if (id) await connectAndKeep(id);
+              }}
+              style={({ pressed }) => [styles.reconnectBtn, pressed && { opacity: 0.8 }]}
+            >
+              <Text style={styles.reconnectBtnText}>Re-subscribe BLE</Text>
+            </Pressable>
+          )}
           <Text style={styles.hint}>
             Internet available toh cloud, warna BLE se control hoga.
           </Text>
@@ -303,4 +334,22 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
   },
   hint: { ...fonts.small, color: colors.textDim, marginTop: 10 },
+  errorText: {
+    ...fonts.small,
+    color: colors.danger,
+    marginTop: 10,
+    fontFamily: 'Manrope_600SemiBold',
+  },
+  reconnectBtn: {
+    marginTop: 12,
+    borderWidth: 1,
+    borderColor: colors.gold,
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  reconnectBtnText: {
+    ...fonts.bodyMed,
+    color: colors.gold,
+  },
 });
