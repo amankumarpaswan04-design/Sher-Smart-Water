@@ -3,12 +3,13 @@ import { View, Text, StyleSheet } from 'react-native';
 import { Bluetooth, Cloud, WifiOff } from 'lucide-react-native';
 import { colors, fonts } from '../theme';
 
-export type ConnMode = 'ble' | 'firebase' | 'offline';
+export type ConnMode = 'ble' | 'firebase' | 'device_offline' | 'offline';
 
 export default function ConnectionBadge({ mode }: { mode: ConnMode }) {
   const map = {
     ble: { Icon: Bluetooth, text: 'BLE Connected', color: colors.gold },
     firebase: { Icon: Cloud, text: 'Cloud Connected', color: colors.success },
+    device_offline: { Icon: WifiOff, text: 'Device Offline', color: colors.danger },
     offline: { Icon: WifiOff, text: 'Offline', color: colors.danger },
   } as const;
   const { Icon, text, color } = map[mode];

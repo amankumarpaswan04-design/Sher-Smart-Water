@@ -46,9 +46,10 @@
 // ============================================================================
 //  USER CONFIG
 // ============================================================================
-#define API_KEY        "AIzaSyB9yt2ooJhOteBNTo3sJve1pbZ8V_J15-w"
-#define DATABASE_URL   "https://shersmartwater-default-rtdb.firebaseio.com"
-#define USE_ANONYMOUS_AUTH   false
+// Sher Smart Water — real project keys (owner: user's Firebase)
+#define API_KEY        "AIzaSyBvvR99hvx6WaLMOCLbkhgMZfwz3Qx6STU"
+#define DATABASE_URL   "https://sher-smart-water-default-rtdb.firebaseio.com"
+#define USE_ANONYMOUS_AUTH   true   // enable anonymous auth so RTDB writes work
 
 // ---- Hardware pins ----
 #define PIN_RELAY_MOTOR     26    // active-HIGH relay
@@ -109,6 +110,13 @@ bool      motorRunning   = false;
 bool      autoCut        = true;
 bool      dryRun         = false;
 int       waterLevelPct  = 0;
+
+// Auto-cut grace: only cut motor after tank has been at/above 100% for
+// AUTO_CUT_GRACE_MS continuously. Prevents premature cut when the
+// ultrasonic reading briefly touches 99/100 due to noise.
+#define AUTO_CUT_TARGET_PCT   100
+#define AUTO_CUT_GRACE_MS     6000    // 6s continuous at target
+uint32_t  autoCutFirstMs   = 0;       // 0 = not currently at target
 
 uint32_t  lastFbPush       = 0;
 uint32_t  lastBlePush      = 0;
@@ -374,8 +382,46 @@ void pushBleTelemetry() {
 }
 
 // ============================================================================
-//  WiFi
+//  WiFi / Firebase auto-recovery
 // ============================================================================
+// Called periodically from loop(). If WiFi drops after a power cut and reconnects
+// on its own, we still need to make sure Firebase is re-initialized (setupFirebase
+// is only called from setup() by default). We also re-sync NTP + RTC.
+
+bool firebaseInited = false;
+uint32_t lastReconnectAttempt = 0;
+#define RECONNECT_PERIOD_MS   10000   // try every 10s while offline
+
+void ensureNetworkReady() {
+  uint32_t now = millis();
+  bool wifiUp = (WiFi.status() == WL_CONNECTED);
+
+  if (!wifiUp) {
+    // Try to reconnect using stored creds every RECONNECT_PERIOD_MS.
+    if (now - lastReconnectAttempt > RECONNECT_PERIOD_MS) {
+      lastReconnectAttempt = now;
+      String s = prefs.getString("ssid", "");
+      String p = prefs.getString("pwd",  "");
+      if (s.length()) {
+        log("WiFi down — attempting reconnect...");
+        WiFi.disconnect(true, false);
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(s.c_str(), p.c_str());
+      }
+    }
+    return;
+  }
+
+  // WiFi is up. If we haven't set up Firebase yet in this session, do it now.
+  if (!firebaseInited) {
+    log("WiFi up post-boot — syncing NTP + starting Firebase.");
+    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER);
+    syncRtcFromNtp();
+    setupFirebase();
+    firebaseInited = true;
+  }
+}
+
 void connectWifi(const String &ssid, const String &pwd, uint32_t timeoutMs) {
   if (ssid.isEmpty()) return;
   log("Connecting WiFi: " + ssid);
@@ -418,7 +464,17 @@ void pushTelemetry() {
   if (!Firebase.ready()) return;
   Firebase.RTDB.setInt (&fbdo, "/waterLevel",   waterLevelPct);
   Firebase.RTDB.setBool(&fbdo, "/motorControl", motorRunning);
-  Firebase.RTDB.setInt (&fbdo, "/last_seen",    (int)(millis() / 1000));
+  // /last_seen is the app's heartbeat marker. We push it every FB cycle
+  // (~3s). App treats device as OFFLINE if this value stops changing
+  // for >15s. Use epoch time if RTC/NTP is set; otherwise fall back to
+  // millis()/1000 (still monotonically increasing, still a valid change
+  // indicator).
+  time_t epoch = time(nullptr);
+  int32_t hb = (epoch > 1700000000) ? (int32_t)epoch : (int32_t)(millis() / 1000);
+  Firebase.RTDB.setInt(&fbdo, "/last_seen", hb);
+  Firebase.RTDB.setBool(&fbdo, "/deviceOnline", true);
+  Firebase.RTDB.setBool(&fbdo, "/dryRun", dryRun);
+  Firebase.RTDB.setBool(&fbdo, "/autoCut", autoCut);
 }
 
 void pullControlState() {
@@ -532,9 +588,33 @@ void checkSchedules() {
 }
 
 void applySafety() {
-  if (!motorRunning) return;
-  if (autoCut && waterLevelPct >= 99) { log("Auto-Cut"); setMotor(false, "safety"); }
-  if (dryRun  && isProbeDry())        { log("Dry-Run");  setMotor(false, "safety"); }
+  if (!motorRunning) {
+    autoCutFirstMs = 0;   // reset while motor is off
+    return;
+  }
+  // Auto-Cut with hysteresis + grace period.
+  // Requires water level to STAY at >= AUTO_CUT_TARGET_PCT (100%) for
+  // AUTO_CUT_GRACE_MS (6s) before actually cutting the motor.
+  if (autoCut) {
+    uint32_t now = millis();
+    if (waterLevelPct >= AUTO_CUT_TARGET_PCT) {
+      if (autoCutFirstMs == 0) {
+        autoCutFirstMs = now;
+        log("Auto-Cut: tank at 100%, waiting grace period...");
+      } else if (now - autoCutFirstMs >= AUTO_CUT_GRACE_MS) {
+        log("Auto-Cut fired (100% for 6s)");
+        setMotor(false, "safety");
+        autoCutFirstMs = 0;
+      }
+    } else {
+      // Level dropped below 100 — reset grace timer.
+      if (autoCutFirstMs != 0) {
+        log("Auto-Cut grace reset (level fell below 100%)");
+      }
+      autoCutFirstMs = 0;
+    }
+  }
+  if (dryRun && isProbeDry()) { log("Dry-Run"); setMotor(false, "safety"); }
 }
 
 // ============================================================================
@@ -588,6 +668,7 @@ void setup() {
     configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER);
     syncRtcFromNtp();
     setupFirebase();
+    firebaseInited = true;
   }
 }
 
@@ -611,8 +692,13 @@ void loop() {
       configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER);
       syncRtcFromNtp();
       setupFirebase();
+      firebaseInited = true;
     }
   }
+
+  // 1b. Auto-recover WiFi + Firebase after power cut.
+  // Runs on every loop iteration (cheap when already up).
+  ensureNetworkReady();
 
   // 2. Sensors + safety
   if (now - lastSensorRead > SENSOR_PERIOD_MS) {

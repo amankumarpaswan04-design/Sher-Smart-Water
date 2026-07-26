@@ -41,6 +41,12 @@ export default function Dashboard() {
   const [connected, setConnected] = useState<ConnMode>('offline');
   const [bleDeviceId, setBleDeviceId] = useState<string | null>(null);
   const [firebaseAlive, setFirebaseAlive] = useState(false);
+  // Device (ESP32) online tracking via heartbeat freshness.
+  // ESP32 firmware pushes /last_seen every 3s. If we don't see it change
+  // for > 15s while phone can still reach Firebase, the device is offline.
+  const [deviceLastSeenMs, setDeviceLastSeenMs] = useState<number>(0);
+  const [deviceOnline, setDeviceOnline] = useState(false);
+  const lastSeenRef = useRef<number | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [bleError, setBleError] = useState<string | null>(null);
   const [lastTelemetryMs, setLastTelemetryMs] = useState<number>(0);
@@ -76,6 +82,33 @@ export default function Dashboard() {
       (val) => {
         setFirebaseAlive(true);
         if (val && typeof val === 'object') {
+          // Detect ESP32 heartbeat freshness. Firmware pushes /last_seen
+          // every ~3s. Two possible formats:
+          //   (a) Legacy: millis()/1000 (small counter that only grows).
+          //   (b) New:    epoch seconds (> 1_700_000_000).
+          // For (b) we compare directly against wall clock. For (a) we only
+          // trust a change since the previous read.
+          const incoming =
+            typeof val.last_seen === 'number'
+              ? val.last_seen
+              : typeof val.lastSeen === 'number'
+              ? val.lastSeen
+              : null;
+          if (incoming !== null) {
+            const isEpoch = incoming > 1_700_000_000;
+            if (isEpoch) {
+              // Trust absolute value; only mark fresh if <15s old.
+              const ageSec = Date.now() / 1000 - incoming;
+              if (ageSec < 15) setDeviceLastSeenMs(Date.now());
+            } else if (
+              lastSeenRef.current !== null &&
+              incoming !== lastSeenRef.current
+            ) {
+              // Legacy: value must actually change between callbacks.
+              setDeviceLastSeenMs(Date.now());
+            }
+            lastSeenRef.current = incoming;
+          }
           setState((prev) => ({
             ...prev,
             waterLevel: Number(val.waterLevel ?? prev.waterLevel) || 0,
@@ -93,12 +126,30 @@ export default function Dashboard() {
     return () => { try { unsub(); } catch (e) { /* noop */ } };
   }, []);
 
-  // Connection mode priority: Firebase live > BLE > Offline
+  // Poll device-online status every 2s based on heartbeat freshness.
+  // Threshold: 15s (firmware pushes every 3s, so this allows ~5 misses).
   useEffect(() => {
-    if (firebaseAlive) setConnected('firebase');
-    else if (bleDeviceId) setConnected('ble');
+    const HEARTBEAT_STALE_MS = 15000;
+    const tick = () => {
+      if (deviceLastSeenMs === 0) {
+        setDeviceOnline(false);
+        return;
+      }
+      const fresh = Date.now() - deviceLastSeenMs < HEARTBEAT_STALE_MS;
+      setDeviceOnline(fresh);
+    };
+    tick();
+    const id = setInterval(tick, 2000);
+    return () => clearInterval(id);
+  }, [deviceLastSeenMs]);
+
+  // Connection mode priority: BLE > Firebase(device online) > Device offline > Offline
+  useEffect(() => {
+    if (bleDeviceId) setConnected('ble');
+    else if (firebaseAlive && deviceOnline) setConnected('firebase');
+    else if (firebaseAlive && !deviceOnline) setConnected('device_offline');
     else setConnected('offline');
-  }, [firebaseAlive, bleDeviceId]);
+  }, [firebaseAlive, bleDeviceId, deviceOnline]);
 
   const onToggleMotor = async (next: boolean) => {
     if (writeLock.current) return;
@@ -212,13 +263,24 @@ export default function Dashboard() {
               <View
                 style={[
                   styles.dot,
-                  { backgroundColor: firebaseAlive ? colors.success : colors.textDim },
+                  {
+                    backgroundColor:
+                      firebaseAlive && deviceOnline
+                        ? colors.success
+                        : firebaseAlive
+                        ? colors.danger
+                        : colors.textDim,
+                  },
                 ]}
               />
-              <Text style={styles.modeText}>Firebase (Cloud)</Text>
+              <Text style={styles.modeText}>Device (Cloud)</Text>
             </View>
-            <Text style={styles.modeBadge}>
-              {firebaseAlive ? 'CONNECTED' : 'OFFLINE'}
+            <Text style={styles.modeBadge} testID="cloud-status-text">
+              {firebaseAlive && deviceOnline
+                ? 'ONLINE'
+                : firebaseAlive
+                ? 'OFFLINE'
+                : 'NO INTERNET'}
             </Text>
           </View>
           <View style={styles.modeRow}>
@@ -235,6 +297,13 @@ export default function Dashboard() {
               {bleDeviceId ? 'CONNECTED' : 'OFFLINE'}
             </Text>
           </View>
+          {firebaseAlive && (
+            <Text style={styles.hint} testID="cloud-last-seen">
+              {deviceLastSeenMs
+                ? `Device last seen: ${Math.round((Date.now() - deviceLastSeenMs) / 1000)}s ago`
+                : 'Waiting for device heartbeat…'}
+            </Text>
+          )}
           {bleDeviceId && (
             <Text style={styles.hint} testID="ble-last-telemetry">
               {lastTelemetryMs
