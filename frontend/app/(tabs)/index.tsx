@@ -86,8 +86,7 @@ export default function Dashboard() {
           // every ~3s. Two possible formats:
           //   (a) Legacy: millis()/1000 (small counter that only grows).
           //   (b) New:    epoch seconds (> 1_700_000_000).
-          // For (b) we compare directly against wall clock. For (a) we only
-          // trust a change since the previous read.
+          // Freshness threshold: 8s (≈ tolerates 2 missed pushes).
           const incoming =
             typeof val.last_seen === 'number'
               ? val.last_seen
@@ -97,9 +96,9 @@ export default function Dashboard() {
           if (incoming !== null) {
             const isEpoch = incoming > 1_700_000_000;
             if (isEpoch) {
-              // Trust absolute value; only mark fresh if <15s old.
+              // Trust absolute value; only mark fresh if <8s old.
               const ageSec = Date.now() / 1000 - incoming;
-              if (ageSec < 15) setDeviceLastSeenMs(Date.now());
+              if (ageSec < 8) setDeviceLastSeenMs(Date.now());
             } else if (
               lastSeenRef.current !== null &&
               incoming !== lastSeenRef.current
@@ -126,10 +125,10 @@ export default function Dashboard() {
     return () => { try { unsub(); } catch (e) { /* noop */ } };
   }, []);
 
-  // Poll device-online status every 2s based on heartbeat freshness.
-  // Threshold: 15s (firmware pushes every 3s, so this allows ~5 misses).
+  // Poll device-online status every 1s based on heartbeat freshness.
+  // Threshold: 8s (firmware pushes every 3s, so this allows ~2 missed pushes).
   useEffect(() => {
-    const HEARTBEAT_STALE_MS = 15000;
+    const HEARTBEAT_STALE_MS = 8000;
     const tick = () => {
       if (deviceLastSeenMs === 0) {
         setDeviceOnline(false);
@@ -139,7 +138,7 @@ export default function Dashboard() {
       setDeviceOnline(fresh);
     };
     tick();
-    const id = setInterval(tick, 2000);
+    const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [deviceLastSeenMs]);
 
