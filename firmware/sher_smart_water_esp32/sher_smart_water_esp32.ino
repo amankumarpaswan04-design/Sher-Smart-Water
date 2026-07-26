@@ -43,6 +43,15 @@
 #include <RTClib.h>
 #include <LiquidCrystal_I2C.h>
 
+// NimBLE v2.x changed callback signatures (added NimBLEConnInfo&) and removed
+// NimBLEAdvertising::setMinPreferred(). We detect the version via a header
+// that only exists in v2 and use the correct API for each.
+#if __has_include(<NimBLEConnInfo.h>)
+  #define NIMBLE_V2 1
+#else
+  #define NIMBLE_V2 0
+#endif
+
 // ============================================================================
 //  USER CONFIG
 // ============================================================================
@@ -299,7 +308,11 @@ void syncRtcFromNtp() {
 //  BLE
 // ============================================================================
 class WifiWriteCB : public NimBLECharacteristicCallbacks {
+#if NIMBLE_V2
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &connInfo) override {
+#else
   void onWrite(NimBLECharacteristic *c) override {
+#endif
     std::string raw = c->getValue();
     if (raw.empty()) return;
     log("BLE WiFi write: " + String(raw.c_str()));
@@ -316,7 +329,11 @@ class WifiWriteCB : public NimBLECharacteristicCallbacks {
 };
 
 class MotorWriteCB : public NimBLECharacteristicCallbacks {
+#if NIMBLE_V2
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &connInfo) override {
+#else
   void onWrite(NimBLECharacteristic *c) override {
+#endif
     std::string raw = c->getValue();
     if (raw.empty()) return;
     String v = String(raw.c_str()); v.trim(); v.toUpperCase();
@@ -333,7 +350,11 @@ class MotorWriteCB : public NimBLECharacteristicCallbacks {
 
 void startBle() {
   NimBLEDevice::init(BLE_DEVICE_NAME);
+#if NIMBLE_V2
+  NimBLEDevice::setPower(3);   // v2 takes int8 dBm (approx +9dBm)
+#else
   NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+#endif
   NimBLEServer  *server  = NimBLEDevice::createServer();
   NimBLEService *service = server->createService(BLE_SERVICE_UUID);
 
@@ -361,7 +382,10 @@ void startBle() {
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   adv->addServiceUUID(BLE_SERVICE_UUID);
   adv->setName(BLE_DEVICE_NAME);
+#if !NIMBLE_V2
+  // v1 only — removed in v2 (advertising params now default to sensible values)
   adv->setMinPreferred(0x06);
+#endif
   adv->start();
   log(String("BLE advertising as ") + BLE_DEVICE_NAME);
 }
