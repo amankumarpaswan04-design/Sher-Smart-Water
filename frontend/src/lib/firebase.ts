@@ -47,7 +47,8 @@ export const subscribe = (
 
 export type Schedule = {
   enabled: boolean;
-  time: string; // "HH:MM"
+  startTime: string; // "HH:MM" — motor ON at this time
+  endTime: string;   // "HH:MM" — motor OFF at this time
 };
 
 export type DeviceState = {

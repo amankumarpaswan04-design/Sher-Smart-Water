@@ -6,36 +6,35 @@ import { colors, fonts, spacing } from '../../src/theme';
 import { subscribe, updateValues, Schedule } from '../../src/lib/firebase';
 
 const SLOTS: ScheduleSlot[] = ['morning', 'afternoon', 'evening'];
-const DEFAULT_TIMES: Record<ScheduleSlot, string> = {
-  morning: '06:30',
-  afternoon: '13:00',
-  evening: '19:00',
+const DEFAULTS: Record<ScheduleSlot, { startTime: string; endTime: string }> = {
+  morning: { startTime: '06:30', endTime: '07:00' },
+  afternoon: { startTime: '13:00', endTime: '13:30' },
+  evening: { startTime: '19:00', endTime: '19:30' },
 };
 
 export default function ScheduleScreen() {
   const [schedules, setSchedules] = useState<Record<ScheduleSlot, Schedule>>({
-    morning: { enabled: false, time: DEFAULT_TIMES.morning },
-    afternoon: { enabled: false, time: DEFAULT_TIMES.afternoon },
-    evening: { enabled: false, time: DEFAULT_TIMES.evening },
+    morning: { enabled: false, ...DEFAULTS.morning },
+    afternoon: { enabled: false, ...DEFAULTS.afternoon },
+    evening: { enabled: false, ...DEFAULTS.evening },
   });
 
   useEffect(() => {
     const unsub = subscribe('/schedules', (val) => {
       if (val && typeof val === 'object') {
-        setSchedules((prev) => ({
-          morning: {
-            enabled: !!val.morning?.enabled,
-            time: val.morning?.time || prev.morning.time,
-          },
-          afternoon: {
-            enabled: !!val.afternoon?.enabled,
-            time: val.afternoon?.time || prev.afternoon.time,
-          },
-          evening: {
-            enabled: !!val.evening?.enabled,
-            time: val.evening?.time || prev.evening.time,
-          },
-        }));
+        setSchedules((prev) => {
+          const next = { ...prev };
+          (SLOTS as ScheduleSlot[]).forEach((s) => {
+            const v = val[s] || {};
+            next[s] = {
+              enabled: !!v.enabled,
+              // Backwards-compat: old `time` field is treated as startTime if present
+              startTime: v.startTime || v.time || prev[s].startTime,
+              endTime: v.endTime || prev[s].endTime,
+            };
+          });
+          return next;
+        });
       }
     });
     return () => {
@@ -71,15 +70,18 @@ export default function ScheduleScreen() {
             key={slot}
             slot={slot}
             enabled={schedules[slot].enabled}
-            time={schedules[slot].time}
+            startTime={schedules[slot].startTime}
+            endTime={schedules[slot].endTime}
             onToggle={(v) => updateSlot(slot, { enabled: v })}
-            onTimeChange={(t) => updateSlot(slot, { time: t })}
+            onStartChange={(t) => updateSlot(slot, { startTime: t })}
+            onEndChange={(t) => updateSlot(slot, { endTime: t })}
           />
         ))}
 
         <View style={styles.note} testID="schedule-info">
           <Text style={styles.noteText}>
-            Schedules sync to your ESP32 via Firebase. Times use device local clock.
+            Motor automatically turns ON at the start time and OFF at the stop time.
+            Times use the device local clock. Auto-Cut and Dry-Run safety still apply.
           </Text>
         </View>
       </ScrollView>
